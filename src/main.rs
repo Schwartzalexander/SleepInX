@@ -34,9 +34,10 @@ struct Config {
     default_display_minutes: u32,
     run_at_startup: bool,
     disable_hue_sync: bool,
+    last_timer_minutes: u32,
 }
 impl Default for Config {
-    fn default() -> Self { Self { default_display_minutes: 10, run_at_startup: false, disable_hue_sync: false } }
+    fn default() -> Self { Self { default_display_minutes: 10, run_at_startup: false, disable_hue_sync: false, last_timer_minutes: 30 } }
 }
 
 struct App {
@@ -51,6 +52,10 @@ struct App {
     dark: bool,
     dark_brush: HBRUSH,
     title_font: HFONT,
+    body_font: HFONT,
+    timer_font: HFONT,
+    input_brush: HBRUSH,
+    hue_was_syncing: bool,
 }
 static mut APP: Option<App> = None;
 
@@ -62,7 +67,11 @@ fn load_config(path: &PathBuf) -> Config {
 fn save_config() {
     unsafe {
         if let Some(a) = APP.as_ref() {
-            if let Ok(data) = serde_json::to_vec_pretty(&a.config) { let _ = std::fs::write(&a.config_path, data); }
+            if let Ok(data) = serde_json::to_vec_pretty(&a.config) {
+                if std::fs::write(&a.config_path, data).is_err() {
+                    notify_error("Die config.json neben der EXE konnte nicht gespeichert werden. Bitte Schreibrechte im Programmordner prüfen.");
+                }
+            }
         }
     }
 }
@@ -76,9 +85,16 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: i32, x: 
 }
 unsafe fn button(hwnd: HWND, label: &str, id: i32, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        let b = child(hwnd, "BUTTON", label, WS_TABSTOP | BS_PUSHBUTTON as u32, id, x, y, w, h);
-        let empty = wide("");
-        SetWindowTheme(b, empty.as_ptr(), empty.as_ptr());
+        child(hwnd, "BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, id, x, y, w, h);
+    }
+}
+unsafe fn input(hwnd: HWND, value: u32, id: i32, x: i32, y: i32, w: i32) -> HWND {
+    unsafe {
+        child(hwnd, "STATIC", "", 0x000D, 120, x, y, w, 44);
+        let edit = child(hwnd, "EDIT", &value.to_string(), ES_NUMBER as u32 | WS_TABSTOP, id, x+12, y+9, w-24, 27);
+        SendMessageW(edit, WM_SETFONT, APP.as_ref().unwrap().body_font as usize, 1);
+        SendMessageW(edit, 0x00C5, 5, 0);
+        edit
     }
 }
 unsafe fn create_controls(hwnd: HWND, settings: bool) {
@@ -91,17 +107,14 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
             let section = child(hwnd, "STATIC", "Display-Sleep nach Timer (Minuten)", 0, 0, 20, 67, 290, 26);
             SendMessageW(section, WM_SETFONT, font as usize, 1);
             let val = APP.as_ref().map(|a| a.config.default_display_minutes).unwrap_or(10);
-            let val = wide(&val.to_string());
-            let edit = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), val.as_ptr(),
-                WS_CHILD | WS_VISIBLE | ES_NUMBER as u32 | WS_TABSTOP, 20, 99, 290, 38, hwnd,
-                ID_DISPLAY as HMENU, GetModuleHandleW(null_mut()), null_mut());
-            SendMessageW(edit, WM_SETFONT, font as usize, 1);
-            SendMessageW(edit, 0x00D3, 10, 10);
+            input(hwnd, val, ID_DISPLAY, 20, 99, 290);
             child(hwnd, "BUTTON", "Mit Windows starten", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_AUTOSTART, 20, 153, 290, 30);
             child(hwnd, "BUTTON", "Philips Hue Sync während Timer pausieren", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_HUE, 20, 192, 290, 30);
-            button(hwnd, "Speichern", ID_SAVE, 20, 244, 138, 38);
-            button(hwnd, "Zurück", ID_BACK, 172, 244, 138, 38);
-            button(hwnd, "Beenden", ID_EXIT, 20, 290, 290, 38);
+            let note = child(hwnd, "STATIC", "Hue Sync: Einstellungen > Allgemein >\nApp-Konnektivität > Fernsteuerung aktivieren.", 0, 0, 20, 224, 290, 40);
+            SendMessageW(note, WM_SETFONT, font as usize, 1);
+            button(hwnd, "Speichern", ID_SAVE, 20, 276, 138, 38);
+            button(hwnd, "Zurück", ID_BACK, 172, 276, 138, 38);
+            button(hwnd, "Beenden", ID_EXIT, 20, 322, 290, 38);
             let a = APP.as_ref().unwrap();
             let auto = GetDlgItem(hwnd, ID_AUTOSTART);
             SendMessageW(auto, BM_SETCHECK, if a.config.run_at_startup { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
@@ -113,15 +126,11 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
                 let remain = a.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
                 let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
                 let count = child(hwnd, "STATIC", &s, 0, ID_COUNTDOWN, 20, 73, 290, 48);
-                let timer_font = CreateFontW(-32, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+                let timer_font = APP.as_ref().unwrap().timer_font;
                 SendMessageW(count, WM_SETFONT, timer_font as usize, 1);
                 button(hwnd, "Stop", ID_STOP, 103, 143, 130, 40);
             } else {
-                let edit = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), wide("30").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | ES_NUMBER as u32 | WS_TABSTOP, 20, 85, 190, 40, hwnd,
-                    ID_INPUT as HMENU, GetModuleHandleW(null_mut()), null_mut());
-                SendMessageW(edit, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
-                SendMessageW(edit, 0x00D3, 10, 10);
+                let edit = input(hwnd, a.config.last_timer_minutes.clamp(1,10080), ID_INPUT, 20, 85, 190);
                 SetWindowSubclass(edit, Some(edit_subclass), 1, hwnd as usize);
                 button(hwnd, "Start", ID_START, 220, 85, 90, 40);
                 SetFocus(edit);
@@ -138,7 +147,7 @@ unsafe fn popup_at(settings: bool, position: Option<(i32, i32)>) {
         let Some(a) = APP.as_mut() else { return };
         if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
         a.settings_page = settings;
-        let (w, h) = (336, if settings { 350 } else if a.running { 220 } else { 166 });
+        let (w, h) = (336, if settings { 380 } else { 220 });
         let mut p: POINT = zeroed();
         GetCursorPos(&mut p);
         let (x, y) = position.unwrap_or((p.x - w / 2, p.y - h - 8));
@@ -152,18 +161,21 @@ unsafe fn popup_at(settings: bool, position: Option<(i32, i32)>) {
     }
 }
 
-unsafe fn popup_position() -> Option<(i32, i32)> {
+unsafe fn rebuild_timer(hwnd: HWND) {
     unsafe {
-        let hwnd = APP.as_ref()?.hwnd;
-        if hwnd.is_null() { return None; }
-        let mut r: RECT = zeroed();
-        if GetWindowRect(hwnd, &mut r) != 0 { Some((r.left, r.top)) } else { None }
+        loop {
+            let control = GetWindow(hwnd, GW_CHILD);
+            if control.is_null() { break; }
+            DestroyWindow(control);
+        }
+        create_controls(hwnd, false);
+        InvalidateRect(hwnd, null_mut(), 1);
     }
 }
 unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, parent: usize) -> LRESULT {
     unsafe {
         if msg == WM_KEYDOWN && wp as u32 == 0x0D {
-            SendMessageW(parent as HWND, WM_COMMAND, ID_START as usize, 0);
+            PostMessageW(parent as HWND, WM_COMMAND, ID_START as usize, 0);
             return 0;
         }
         DefSubclassProc(hwnd, msg, wp, lp)
@@ -191,37 +203,37 @@ fn set_autostart(enabled: bool) {
     }
 }
 
+mod hue;
+
 fn hue_sync(enable: bool) {
-    // Best-effort pause/resume via NtSuspendProcess for the Hue Sync app, if running.
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE { return; }
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                let name = String::from_utf16_lossy(&entry.szExeFile);
-                if name.trim_end_matches('\0').eq_ignore_ascii_case("HueSync.exe") {
-                    let proc = OpenProcess(PROCESS_SUSPEND_RESUME, 0, entry.th32ProcessID);
-                    if !proc.is_null() {
-                        let f = if enable { "NtResumeProcess" } else { "NtSuspendProcess" };
-                        let module = GetModuleHandleW(wide("ntdll.dll").as_ptr());
-                        let addr = GetProcAddress(module, f.as_bytes().as_ptr());
-                        if let Some(call) = addr { let func: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(call); func(proc); }
-                        CloseHandle(proc);
-                    }
-                }
-                if Process32NextW(snap, &mut entry) == 0 { break; }
+        if enable && !APP.as_ref().unwrap().hue_was_syncing { return; }
+        match hue::set_sync(enable) {
+            Ok(was_syncing) => APP.as_mut().unwrap().hue_was_syncing = !enable && was_syncing,
+            Err(error) => {
+                notify_error(&error);
             }
         }
-        CloseHandle(snap);
+    }
+}
+fn notify_error(error: &str) {
+    unsafe {
+        let Some(a) = APP.as_ref() else { return };
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = a.main_hwnd;
+        data.uID = 1;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        for (out, ch) in data.szInfo.iter_mut().take(255).zip(error.encode_utf16()) { *out = ch; }
+        let title = wide("Sleep In X");
+        data.szInfoTitle[..title.len()].copy_from_slice(&title);
+        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
-use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::LibraryLoader::*;
-use windows_sys::Win32::System::Threading::*;
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODS_FOCUS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, SetFocus, UnregisterHotKey};
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -238,20 +250,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_COMMAND => {
                 match (wp & 0xffff) as i32 {
+                    ID_INPUT if (wp >> 16) as u16 == EN_CHANGE as u16 => {
+                        let mut b = [0u16; 24];
+                        GetWindowTextW(GetDlgItem(hwnd, ID_INPUT), b.as_mut_ptr(), 24);
+                        if let Ok(value) = String::from_utf16_lossy(&b).trim_matches('\0').parse::<u32>() {
+                            if (1..=10080).contains(&value) {
+                                APP.as_mut().unwrap().config.last_timer_minutes = value;
+                                save_config();
+                            }
+                        }
+                    }
                     ID_START => {
                         let mut b = [0u16; 24]; GetWindowTextW(GetDlgItem(hwnd, ID_INPUT), b.as_mut_ptr(), 24);
                         let mins = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u64>().unwrap_or(0);
                         if mins > 0 && mins <= 10080 {
-                            let position = popup_position();
                             let a = APP.as_mut().unwrap(); a.running = true; a.deadline = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
+                            a.config.last_timer_minutes = mins as u32;
+                            save_config();
                             powercfg(1); if a.config.disable_hue_sync { hue_sync(false); }
-                            popup_at(false, position);
+                            rebuild_timer(hwnd);
                         }
                     }
                     ID_STOP => {
                         let a = APP.as_mut().unwrap(); a.running = false; a.deadline = None;
-                        powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); }
-                        popup_at(false, popup_position());
+                        powercfg(a.config.default_display_minutes); if a.hue_was_syncing { hue_sync(true); }
+                        rebuild_timer(hwnd);
                     }
                     ID_AUTOSTART | ID_HUE => {}
                     ID_SAVE => {
@@ -274,7 +297,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.running = false;
                     a.deadline = None;
                     powercfg(a.config.default_display_minutes);
-                    if a.config.disable_hue_sync { hue_sync(true); }
+                    if a.hue_was_syncing { hue_sync(true); }
                 }
                 PostQuitMessage(0);
                 0
@@ -284,7 +307,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if a.running {
                     if a.deadline.map(|d| d <= Instant::now()).unwrap_or(false) {
                         a.running = false; a.deadline = None; powercfg(a.config.default_display_minutes);
-                        if a.config.disable_hue_sync { hue_sync(true); }
+                        if a.hue_was_syncing { hue_sync(true); }
                         SetSuspendState(false, true, false);
                         if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
                     } else if !a.hwnd.is_null() {
@@ -294,6 +317,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 0
+            }
+            WM_DRAWITEM => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                let input_frame = item.CtlID == 120;
+                let color = if input_frame { if APP.as_ref().unwrap().dark { 0x00303030 } else { 0x00F2F2F2 } }
+                    else if item.itemState & ODS_SELECTED != 0 { 0x00505050 } else { 0x00383838 };
+                let brush = CreateSolidBrush(color);
+                FillRect(item.hDC, &item.rcItem, brush);
+                DeleteObject(brush);
+                let border = CreateSolidBrush(if input_frame { 0x00686868 } else { 0x00585858 });
+                FrameRect(item.hDC, &item.rcItem, border);
+                DeleteObject(border);
+                if !input_frame {
+                    SetBkMode(item.hDC, TRANSPARENT as i32);
+                    SetTextColor(item.hDC, 0x00FFFFFF);
+                    let old = SelectObject(item.hDC, GetStockObject(DEFAULT_GUI_FONT));
+                    let mut value = [0u16; 128];
+                    GetWindowTextW(item.hwndItem, value.as_mut_ptr(), 128);
+                    let mut rect = item.rcItem;
+                    DrawTextW(item.hDC, value.as_ptr(), -1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(item.hDC, old);
+                    if item.itemState & ODS_FOCUS != 0 { InflateRect(&mut rect, -4, -4); DrawFocusRect(item.hDC, &rect); }
+                }
+                1
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 if let Some(a) = APP.as_ref() {
@@ -305,12 +352,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if msg == WM_CTLCOLOREDIT {
                         if a.dark {
                             SetTextColor(wp as HDC, 0x00F2F2F2);
-                            SetBkColor(wp as HDC, 0x00202020);
-                            return a.dark_brush as LRESULT;
+                            SetBkColor(wp as HDC, 0x00303030);
+                            return a.input_brush as LRESULT;
                         } else {
                             SetTextColor(wp as HDC, 0x00202020);
-                            SetBkColor(wp as HDC, 0x00FFFFFF);
-                            return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+                            SetBkColor(wp as HDC, 0x00F2F2F2);
+                            return a.input_brush as LRESULT;
                         }
                     }
                     if a.dark {
@@ -357,7 +404,10 @@ fn main() {
         let dark = system_is_dark();
         let dark_brush = CreateSolidBrush(0x00202020);
         let title_font = CreateFontW(-25, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        APP = Some(App { main_hwnd: null_mut(), hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark, dark_brush, title_font });
+        let body_font = CreateFontW(-20, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let timer_font = CreateFontW(-32, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let input_brush = CreateSolidBrush(if dark { 0x00303030 } else { 0x00F2F2F2 });
+        APP = Some(App { main_hwnd: null_mut(), hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark, dark_brush, title_font, body_font, timer_font, input_brush, hue_was_syncing: false });
         let hidden = CreateWindowExW(0, class.as_ptr(), wide("Sleep In X").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null_mut());
         APP.as_mut().unwrap().main_hwnd = hidden;
         let mut data: NOTIFYICONDATAW = zeroed();
@@ -372,6 +422,9 @@ fn main() {
             if !a.icon.is_null() { DestroyIcon(a.icon); }
             if !a.dark_brush.is_null() { DeleteObject(a.dark_brush); }
             if !a.title_font.is_null() { DeleteObject(a.title_font); }
+            DeleteObject(a.body_font);
+            DeleteObject(a.timer_font);
+            DeleteObject(a.input_brush);
         }
     }
 }
@@ -399,5 +452,49 @@ fn system_is_dark() -> bool {
         let mut value: u32 = 1;
         let mut size = std::mem::size_of::<u32>() as u32;
         RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut value as *mut _ as *mut _, &mut size) == ERROR_SUCCESS && value == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_keeps_last_timer_and_supports_old_files() {
+        let config: Config = serde_json::from_str(r#"{"default_display_minutes":10}"#).unwrap();
+        assert_eq!(config.last_timer_minutes, 30);
+        let config = Config { last_timer_minutes: 47, ..Config::default() };
+        let decoded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(decoded.last_timer_minutes, 47);
+    }
+    #[test]
+    fn icon_is_valid_and_loads_without_generic_fallback() {
+        let bytes = include_bytes!("../sleepinx.ico");
+        assert_eq!(i32::from_le_bytes(bytes[26..30].try_into().unwrap()), 64);
+        assert_eq!(i32::from_le_bytes(bytes[30..34].try_into().unwrap()), 128);
+        unsafe {
+            let size = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+            let icon = CreateIconFromResourceEx(bytes[22..].as_ptr(), size, 1, 0x30000, 32, 32, LR_DEFAULTCOLOR);
+            assert!(!icon.is_null(), "embedded icon rejected by Windows");
+            DestroyIcon(icon);
+        }
+    }
+    #[test]
+    fn buttons_paint_dark_background() {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let bitmap = CreateBitmap(100, 50, 1, 32, null_mut());
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let old = SelectObject(dc, bitmap);
+            let item = DRAWITEMSTRUCT {
+                CtlType: 4, CtlID: ID_START as u32, itemID: 0, itemAction: 1, itemState: 0,
+                hwndItem: null_mut(), hDC: dc, rcItem: RECT { left:0, top:0, right:100, bottom:50 }, itemData: 0,
+            };
+            wndproc(null_mut(), WM_DRAWITEM, ID_START as usize, &item as *const _ as isize);
+            assert_eq!(GetPixel(dc, 8, 8), 0x00383838);
+            assert_eq!(GetTextColor(dc), 0x00FFFFFF);
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
     }
 }

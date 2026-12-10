@@ -2,3 +2,5 @@ bin/
 obj/
 target/
 config.json
+dist/
+__pycache__/
