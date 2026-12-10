@@ -4,3 +4,4 @@ target/
 config.json
 dist/
 __pycache__/
+.idea/
