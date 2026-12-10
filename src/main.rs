@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 };
 
 const WM_TRAY: u32 = WM_USER + 1;
+const WM_APP_EXIT: u32 = WM_APP + 10;
 const ID_TIMER: usize = 1;
 const ID_INPUT: i32 = 100;
 const ID_START: i32 = 101;
@@ -128,6 +129,7 @@ unsafe fn popup(settings: bool) {
             WS_POPUP | WS_BORDER | WS_SYSMENU, p.x - w / 2, p.y - h - 8, w, h, null_mut(), null_mut(), GetModuleHandleW(null_mut()), null_mut());
         a.hwnd = hwnd;
         create_controls(hwnd, settings);
+        RegisterHotKey(hwnd, 1, 0, VK_ESCAPE as u32);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
     }
@@ -184,15 +186,18 @@ fn hue_sync(enable: bool) {
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Threading::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, SetFocus, UnregisterHotKey};
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => 0,
             WM_TRAY => {
-                if lp as u32 == WM_LBUTTONUP { popup(false); }
-                else if lp as u32 == WM_RBUTTONUP { popup(true); }
+                match lp as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => popup(false),
+                    WM_RBUTTONUP => popup(true),
+                    _ => {}
+                }
                 0
             }
             WM_COMMAND => {
@@ -225,9 +230,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         save_config(); set_autostart(a.config.run_at_startup); DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut();
                     }
                     ID_BACK => popup(false),
-                    ID_EXIT => { let a = APP.as_mut().unwrap(); if a.running { powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); } } PostQuitMessage(0); }
+                    ID_EXIT => { PostMessageW(APP.as_ref().unwrap().main_hwnd, WM_APP_EXIT, 0, 0); }
                     _ => {}
                 }
+                0
+            }
+            WM_APP_EXIT => {
+                let a = APP.as_mut().unwrap();
+                if a.running {
+                    a.running = false;
+                    a.deadline = None;
+                    powercfg(a.config.default_display_minutes);
+                    if a.config.disable_hue_sync { hue_sync(true); }
+                }
+                PostQuitMessage(0);
                 0
             }
             WM_TIMER if wp == ID_TIMER => {
@@ -265,10 +281,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_KEYDOWN if wp as u32 == VK_ESCAPE && hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
-            WM_KILLFOCUS if hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_HOTKEY if hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize && hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
             WM_CLOSE if hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
-            WM_DESTROY => { if hwnd == APP.as_ref().map(|a| a.hwnd).unwrap_or(null_mut()) { APP.as_mut().unwrap().hwnd = null_mut(); } 0 }
+            WM_DESTROY => {
+                if hwnd != APP.as_ref().map(|a| a.main_hwnd).unwrap_or(null_mut()) {
+                    UnregisterHotKey(hwnd, 1);
+                    if hwnd == APP.as_ref().map(|a| a.hwnd).unwrap_or(null_mut()) { APP.as_mut().unwrap().hwnd = null_mut(); }
+                }
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
