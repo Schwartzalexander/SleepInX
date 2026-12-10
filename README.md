@@ -18,13 +18,24 @@ einzige eigene Registry-Schreibzugriff ist der optionale Autostart-Eintrag.
 
 ## Philips Hue Sync Desktop
 
-In Hue Sync unter **Einstellungen → Allgemein → App-Konnektivität** die
-**Fernsteuerung** aktivieren. Dann die Hue-Option in Sleep In X einschalten.
-Die Verbindung bleibt lokal (`127.0.0.1`, Port aus der Hue-Sync-Konfiguration).
-Sleep In X nutzt `stop_sync`/`start_sync` mit Zustandsbestätigung; es friert
-keine Prozesse mehr ein. Nur zuvor aktive Synchronisierung wird wieder gestartet.
-Fehler werden über eine Tray-Benachrichtigung gemeldet. Die externe
-Hue-Sync-Konfiguration wird lediglich gelesen, nicht verändert.
+Die Hue-Integration ist **optional** und nur für Nutzer von **Philips Hue Sync
+Desktop** gedacht. Sleep In X funktioniert vollständig ohne Hue Sync; wer die
+Integration nicht einschaltet, muss nichts konfigurieren.
+
+Wenn die Option **„Philips Hue Sync während Timer pausieren“** in den
+Einstellungen aktiviert ist, pausiert Sleep In X die Lichtsynchronisierung,
+während der Timer läuft. So werden die Lampen nicht weiter passend zum
+Bildschirminhalt synchronisiert, obwohl der Bildschirm während des Timers
+gegebenenfalls ausgeschaltet wird. War Hue Sync vor dem Timer aktiv, wird es
+beim Abbruch, Beenden oder Ablauf des Timers wieder gestartet. War es vorher
+aus, bleibt es aus.
+
+Dafür muss in Hue Sync unter **Einstellungen → Allgemein →
+App-Konnektivität** die **Fernsteuerung** aktiviert sein. Die Verbindung bleibt
+lokal (`127.0.0.1`, Port aus der Hue-Sync-Konfiguration). Sleep In X bestätigt
+den Zustand über Hue Sync; es friert keine Prozesse ein. Fehler werden über
+eine Tray-Benachrichtigung gemeldet. Die Hue-Sync-Konfiguration wird lediglich
+gelesen, nicht verändert.
 
 ## Build und Tests
 
