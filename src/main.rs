@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![allow(static_mut_refs)]
 
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsStr, mem::zeroed, os::windows::{ffi::OsStrExt, process::CommandExt}, path::PathBuf, ptr::null_mut, time::Instant};
@@ -14,13 +15,17 @@ const ID_TIMER: usize = 1;
 const ID_INPUT: i32 = 100;
 const ID_START: i32 = 101;
 const ID_STOP: i32 = 102;
-const ID_SETTINGS: i32 = 103;
 const ID_EXIT: i32 = 104;
 const ID_SAVE: i32 = 105;
 const ID_BACK: i32 = 106;
 const ID_AUTOSTART: i32 = 107;
 const ID_HUE: i32 = 108;
 const ID_DISPLAY: i32 = 109;
+const ID_COUNTDOWN: i32 = 110;
+const BST_CHECKED: isize = 1;
+const BST_UNCHECKED: isize = 0;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const VK_ESCAPE: u32 = 0x1B;
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +39,7 @@ impl Default for Config {
 }
 
 struct App {
+    main_hwnd: HWND,
     hwnd: HWND,
     icon: HICON,
     config: Config,
@@ -42,6 +48,7 @@ struct App {
     deadline: Option<Instant>,
     settings_page: bool,
     dark: bool,
+    dark_brush: HBRUSH,
 }
 static mut APP: Option<App> = None;
 
@@ -81,8 +88,8 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
             let val = APP.as_ref().map(|a| a.config.default_display_minutes).unwrap_or(10);
             let edit = child(hwnd, "EDIT", &val.to_string(), WS_BORDER | ES_NUMBER as u32 | WS_TABSTOP, ID_DISPLAY, 18, 78, 290, 26);
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
-            button(hwnd, "Mit Windows starten", ID_AUTOSTART, 18, 116, 290, 30);
-            button(hwnd, "Philips Hue Sync während Timer pausieren", ID_HUE, 18, 151, 290, 30);
+            child(hwnd, "BUTTON", "Mit Windows starten", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_AUTOSTART, 18, 116, 290, 30);
+            child(hwnd, "BUTTON", "Philips Hue Sync während Timer pausieren", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_HUE, 18, 151, 290, 30);
             button(hwnd, "Speichern", ID_SAVE, 18, 197, 138, 32);
             button(hwnd, "Zurück", ID_BACK, 170, 197, 138, 32);
             button(hwnd, "Beenden", ID_EXIT, 18, 240, 290, 32);
@@ -96,7 +103,7 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
             if a.running {
                 let remain = a.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
                 let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
-                let count = child(hwnd, "STATIC", &s, 0, 0, 18, 52, 290, 46);
+                let count = child(hwnd, "STATIC", &s, 0, ID_COUNTDOWN, 18, 52, 290, 46);
                 SendMessageW(count, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
                 button(hwnd, "Stop", ID_STOP, 103, 112, 120, 34);
             } else {
@@ -123,7 +130,6 @@ unsafe fn popup(settings: bool) {
         create_controls(hwnd, settings);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
-        SetTimer(hwnd, ID_TIMER, 1000, None);
     }
 }
 
@@ -160,7 +166,7 @@ fn hue_sync(enable: bool) {
                 let name = String::from_utf16_lossy(&entry.szExeFile);
                 if name.trim_end_matches('\0').eq_ignore_ascii_case("HueSync.exe") {
                     let proc = OpenProcess(PROCESS_SUSPEND_RESUME, 0, entry.th32ProcessID);
-                    if proc != 0 {
+                    if !proc.is_null() {
                         let f = if enable { "NtResumeProcess" } else { "NtSuspendProcess" };
                         let module = GetModuleHandleW(wide("ntdll.dll").as_ptr());
                         let addr = GetProcAddress(module, f.as_bytes().as_ptr());
@@ -176,7 +182,9 @@ fn hue_sync(enable: bool) {
 }
 
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -193,13 +201,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let mut b = [0u16; 24]; GetWindowTextW(GetDlgItem(hwnd, ID_INPUT), b.as_mut_ptr(), 24);
                         let mins = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u64>().unwrap_or(0);
                         if mins > 0 && mins <= 10080 {
-                            let mut a = APP.as_mut().unwrap(); a.running = true; a.deadline = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
+                            let a = APP.as_mut().unwrap(); a.running = true; a.deadline = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
                             powercfg(1); if a.config.disable_hue_sync { hue_sync(false); }
                             popup(false);
                         }
                     }
                     ID_STOP => {
-                        let mut a = APP.as_mut().unwrap(); a.running = false; a.deadline = None;
+                        let a = APP.as_mut().unwrap(); a.running = false; a.deadline = None;
                         powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); }
                         popup(false);
                     }
@@ -230,13 +238,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if a.config.disable_hue_sync { hue_sync(true); }
                         SetSuspendState(false, true, false);
                         if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
-                    } else { popup(false); }
+                    } else if !a.hwnd.is_null() {
+                        let remain = a.deadline.unwrap().saturating_duration_since(Instant::now()).as_secs();
+                        let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
+                        text(GetDlgItem(a.hwnd, ID_COUNTDOWN), &s);
+                    }
                 }
                 0
             }
-            WM_KEYDOWN if wp as u32 == VK_ESCAPE => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
-            WM_KILLFOCUS => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
-            WM_CLOSE => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+                if APP.as_ref().map(|a| a.dark).unwrap_or(false) {
+                    SetTextColor(wp as HDC, 0x00F2F2F2);
+                    SetBkColor(wp as HDC, 0x00202020);
+                    return APP.as_ref().unwrap().dark_brush as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ERASEBKGND => {
+                if let Some(a) = APP.as_ref() {
+                    if a.dark {
+                        let mut rect: RECT = zeroed();
+                        GetClientRect(hwnd, &mut rect);
+                        FillRect(wp as HDC, &rect, a.dark_brush);
+                        return 1;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_KEYDOWN if wp as u32 == VK_ESCAPE && hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_KILLFOCUS if hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_CLOSE if hwnd != APP.as_ref().unwrap().main_hwnd => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
             WM_DESTROY => { if hwnd == APP.as_ref().map(|a| a.hwnd).unwrap_or(null_mut()) { APP.as_mut().unwrap().hwnd = null_mut(); } 0 }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -250,14 +281,32 @@ fn main() {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: (COLOR_WINDOW + 1) as HBRUSH, ..zeroed() };
         RegisterClassW(&wc);
         let icon = LoadIconW(instance, 1 as *const u16);
+        let dark = system_is_dark();
+        let dark_brush = if dark { CreateSolidBrush(0x00202020) } else { null_mut() };
+        APP = Some(App { main_hwnd: null_mut(), hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark, dark_brush });
+        let hidden = CreateWindowExW(0, class.as_ptr(), wide("Sleep In X").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null_mut());
+        APP.as_mut().unwrap().main_hwnd = hidden;
         let mut data: NOTIFYICONDATAW = zeroed();
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32; data.uID = 1; data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; data.uCallbackMessage = WM_TRAY; data.hIcon = icon;
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32; data.hWnd = hidden; data.uID = 1; data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; data.uCallbackMessage = WM_TRAY; data.hIcon = icon;
         let tip = wide("Sleep In X"); data.szTip[..tip.len()].copy_from_slice(&tip);
-        APP = Some(App { hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark: false });
         Shell_NotifyIconW(NIM_ADD, &data);
+        SetTimer(hidden, ID_TIMER, 1000, None);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
         Shell_NotifyIconW(NIM_DELETE, &data);
-        if let Some(a) = APP.take() { if !a.icon.is_null() { DestroyIcon(a.icon); } }
+        if let Some(a) = APP.take() {
+            if !a.icon.is_null() { DestroyIcon(a.icon); }
+            if !a.dark_brush.is_null() { DeleteObject(a.dark_brush); }
+        }
+    }
+}
+
+fn system_is_dark() -> bool {
+    unsafe {
+        let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let name = wide("AppsUseLightTheme");
+        let mut value: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut value as *mut _ as *mut _, &mut size) == ERROR_SUCCESS && value == 0
     }
 }
