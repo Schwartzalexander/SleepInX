@@ -122,6 +122,7 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
                     ID_INPUT as HMENU, GetModuleHandleW(null_mut()), null_mut());
                 SendMessageW(edit, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
                 SendMessageW(edit, 0x00D3, 10, 10);
+                SetWindowSubclass(edit, Some(edit_subclass), 1, hwnd as usize);
                 button(hwnd, "Start", ID_START, 220, 85, 90, 40);
                 SetFocus(edit);
             }
@@ -157,6 +158,15 @@ unsafe fn popup_position() -> Option<(i32, i32)> {
         if hwnd.is_null() { return None; }
         let mut r: RECT = zeroed();
         if GetWindowRect(hwnd, &mut r) != 0 { Some((r.left, r.top)) } else { None }
+    }
+}
+unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, parent: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_KEYDOWN && wp as u32 == 0x0D {
+            SendMessageW(parent as HWND, WM_COMMAND, ID_START as usize, 0);
+            return 0;
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
     }
 }
 
@@ -243,11 +253,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); }
                         popup_at(false, popup_position());
                     }
-                    ID_AUTOSTART | ID_HUE => {
-                        let c = GetDlgItem(hwnd, (wp & 0xffff) as i32);
-                        let state = SendMessageW(c, BM_GETCHECK, 0, 0) != BST_CHECKED as isize;
-                        SendMessageW(c, BM_SETCHECK, if state { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
-                    }
+                    ID_AUTOSTART | ID_HUE => {}
                     ID_SAVE => {
                         let mut b = [0u16; 16]; GetWindowTextW(GetDlgItem(hwnd, ID_DISPLAY), b.as_mut_ptr(), 16);
                         let n = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u32>().unwrap_or(10).clamp(1, 120);
