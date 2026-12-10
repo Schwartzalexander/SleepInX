@@ -1,0 +1,263 @@
+#![windows_subsystem = "windows"]
+
+use serde::{Deserialize, Serialize};
+use std::{ffi::OsStr, mem::zeroed, os::windows::{ffi::OsStrExt, process::CommandExt}, path::PathBuf, ptr::null_mut, time::Instant};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{Power::SetSuspendState, Registry::*},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+
+const WM_TRAY: u32 = WM_USER + 1;
+const ID_TIMER: usize = 1;
+const ID_INPUT: i32 = 100;
+const ID_START: i32 = 101;
+const ID_STOP: i32 = 102;
+const ID_SETTINGS: i32 = 103;
+const ID_EXIT: i32 = 104;
+const ID_SAVE: i32 = 105;
+const ID_BACK: i32 = 106;
+const ID_AUTOSTART: i32 = 107;
+const ID_HUE: i32 = 108;
+const ID_DISPLAY: i32 = 109;
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    default_display_minutes: u32,
+    run_at_startup: bool,
+    disable_hue_sync: bool,
+}
+impl Default for Config {
+    fn default() -> Self { Self { default_display_minutes: 10, run_at_startup: false, disable_hue_sync: false } }
+}
+
+struct App {
+    hwnd: HWND,
+    icon: HICON,
+    config: Config,
+    config_path: PathBuf,
+    running: bool,
+    deadline: Option<Instant>,
+    settings_page: bool,
+    dark: bool,
+}
+static mut APP: Option<App> = None;
+
+fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
+fn exe_dir() -> PathBuf { std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default() }
+fn load_config(path: &PathBuf) -> Config {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+fn save_config() {
+    unsafe {
+        if let Some(a) = APP.as_ref() {
+            if let Ok(data) = serde_json::to_vec_pretty(&a.config) { let _ = std::fs::write(&a.config_path, data); }
+        }
+    }
+}
+
+fn text(hwnd: HWND, value: &str) {
+    unsafe { SetWindowTextW(hwnd, wide(value).as_ptr()); }
+}
+unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
+    unsafe { CreateWindowExW(0, wide(class).as_ptr(), wide(label).as_ptr(), WS_CHILD | WS_VISIBLE | style,
+        x, y, w, h, parent, id as HMENU, GetModuleHandleW(null_mut()), null_mut()) }
+}
+unsafe fn button(hwnd: HWND, label: &str, id: i32, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { child(hwnd, "BUTTON", label, WS_TABSTOP | BS_PUSHBUTTON as u32, id, x, y, w, h); }
+}
+unsafe fn label(hwnd: HWND, label: &str, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { child(hwnd, "STATIC", label, 0, 0, x, y, w, h); }
+}
+unsafe fn create_controls(hwnd: HWND, settings: bool) {
+    unsafe {
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let title = child(hwnd, "STATIC", if settings { "Einstellungen" } else { "Sleep In X" }, 0, 0, 18, 14, 280, 28);
+        SendMessageW(title, WM_SETFONT, font as usize, 1);
+        if settings {
+            label(hwnd, "Display-Sleep nach Timer (Minuten)", 18, 52, 290, 22);
+            let val = APP.as_ref().map(|a| a.config.default_display_minutes).unwrap_or(10);
+            let edit = child(hwnd, "EDIT", &val.to_string(), WS_BORDER | ES_NUMBER as u32 | WS_TABSTOP, ID_DISPLAY, 18, 78, 290, 26);
+            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            button(hwnd, "Mit Windows starten", ID_AUTOSTART, 18, 116, 290, 30);
+            button(hwnd, "Philips Hue Sync während Timer pausieren", ID_HUE, 18, 151, 290, 30);
+            button(hwnd, "Speichern", ID_SAVE, 18, 197, 138, 32);
+            button(hwnd, "Zurück", ID_BACK, 170, 197, 138, 32);
+            button(hwnd, "Beenden", ID_EXIT, 18, 240, 290, 32);
+            let a = APP.as_ref().unwrap();
+            let auto = GetDlgItem(hwnd, ID_AUTOSTART);
+            SendMessageW(auto, BM_SETCHECK, if a.config.run_at_startup { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+            let hue = GetDlgItem(hwnd, ID_HUE);
+            SendMessageW(hue, BM_SETCHECK, if a.config.disable_hue_sync { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+        } else {
+            let a = APP.as_ref().unwrap();
+            if a.running {
+                let remain = a.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
+                let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
+                let count = child(hwnd, "STATIC", &s, 0, 0, 18, 52, 290, 46);
+                SendMessageW(count, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
+                button(hwnd, "Stop", ID_STOP, 103, 112, 120, 34);
+            } else {
+                let edit = child(hwnd, "EDIT", "30", WS_BORDER | ES_NUMBER as u32 | WS_TABSTOP, ID_INPUT, 18, 58, 190, 34);
+                SendMessageW(edit, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
+                button(hwnd, "Start", ID_START, 218, 58, 90, 34);
+                SetFocus(edit);
+            }
+        }
+    }
+}
+
+unsafe fn popup(settings: bool) {
+    unsafe {
+        let Some(a) = APP.as_mut() else { return };
+        if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
+        a.settings_page = settings;
+        let (w, h) = (336, if settings { 300 } else { 174 });
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wide("SleepInXWindow").as_ptr(), wide("Sleep In X").as_ptr(),
+            WS_POPUP | WS_BORDER | WS_SYSMENU, p.x - w / 2, p.y - h - 8, w, h, null_mut(), null_mut(), GetModuleHandleW(null_mut()), null_mut());
+        a.hwnd = hwnd;
+        create_controls(hwnd, settings);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+        SetTimer(hwnd, ID_TIMER, 1000, None);
+    }
+}
+
+fn powercfg(minutes: u32) {
+    for mode in ["ac", "dc"] {
+        let _ = std::process::Command::new("powercfg.exe").args(["/change", &format!("monitor-timeout-{mode}"), &minutes.to_string()]).creation_flags(0x08000000).status();
+    }
+}
+
+fn set_autostart(enabled: bool) {
+    unsafe {
+        let keypath = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = wide("SleepInX");
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, keypath.as_ptr(), 0, KEY_SET_VALUE, &mut key) != ERROR_SUCCESS { return; }
+        if enabled {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let value = wide(&format!("\"{}\"", exe.display()));
+            RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr() as *const u8, (value.len() * 2) as u32);
+        } else { RegDeleteValueW(key, name.as_ptr()); }
+        RegCloseKey(key);
+    }
+}
+
+fn hue_sync(enable: bool) {
+    // Best-effort pause/resume via NtSuspendProcess for the Hue Sync app, if running.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE { return; }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let name = String::from_utf16_lossy(&entry.szExeFile);
+                if name.trim_end_matches('\0').eq_ignore_ascii_case("HueSync.exe") {
+                    let proc = OpenProcess(PROCESS_SUSPEND_RESUME, 0, entry.th32ProcessID);
+                    if proc != 0 {
+                        let f = if enable { "NtResumeProcess" } else { "NtSuspendProcess" };
+                        let module = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+                        let addr = GetProcAddress(module, f.as_bytes().as_ptr());
+                        if let Some(call) = addr { let func: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(call); func(proc); }
+                        CloseHandle(proc);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 { break; }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::Threading::*;
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => 0,
+            WM_TRAY => {
+                if lp as u32 == WM_LBUTTONUP { popup(false); }
+                else if lp as u32 == WM_RBUTTONUP { popup(true); }
+                0
+            }
+            WM_COMMAND => {
+                match (wp & 0xffff) as i32 {
+                    ID_START => {
+                        let mut b = [0u16; 24]; GetWindowTextW(GetDlgItem(hwnd, ID_INPUT), b.as_mut_ptr(), 24);
+                        let mins = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u64>().unwrap_or(0);
+                        if mins > 0 && mins <= 10080 {
+                            let mut a = APP.as_mut().unwrap(); a.running = true; a.deadline = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
+                            powercfg(1); if a.config.disable_hue_sync { hue_sync(false); }
+                            popup(false);
+                        }
+                    }
+                    ID_STOP => {
+                        let mut a = APP.as_mut().unwrap(); a.running = false; a.deadline = None;
+                        powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); }
+                        popup(false);
+                    }
+                    ID_AUTOSTART | ID_HUE => {
+                        let c = GetDlgItem(hwnd, (wp & 0xffff) as i32);
+                        let state = SendMessageW(c, BM_GETCHECK, 0, 0) != BST_CHECKED as isize;
+                        SendMessageW(c, BM_SETCHECK, if state { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+                    }
+                    ID_SAVE => {
+                        let mut b = [0u16; 16]; GetWindowTextW(GetDlgItem(hwnd, ID_DISPLAY), b.as_mut_ptr(), 16);
+                        let n = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u32>().unwrap_or(10).clamp(1, 120);
+                        let a = APP.as_mut().unwrap(); a.config.default_display_minutes = n;
+                        a.config.run_at_startup = SendMessageW(GetDlgItem(hwnd, ID_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        a.config.disable_hue_sync = SendMessageW(GetDlgItem(hwnd, ID_HUE), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        save_config(); set_autostart(a.config.run_at_startup); DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut();
+                    }
+                    ID_BACK => popup(false),
+                    ID_EXIT => { let a = APP.as_mut().unwrap(); if a.running { powercfg(a.config.default_display_minutes); if a.config.disable_hue_sync { hue_sync(true); } } PostQuitMessage(0); }
+                    _ => {}
+                }
+                0
+            }
+            WM_TIMER if wp == ID_TIMER => {
+                let a = APP.as_mut().unwrap();
+                if a.running {
+                    if a.deadline.map(|d| d <= Instant::now()).unwrap_or(false) {
+                        a.running = false; a.deadline = None; powercfg(a.config.default_display_minutes);
+                        if a.config.disable_hue_sync { hue_sync(true); }
+                        SetSuspendState(false, true, false);
+                        if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
+                    } else { popup(false); }
+                }
+                0
+            }
+            WM_KEYDOWN if wp as u32 == VK_ESCAPE => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_KILLFOCUS => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_CLOSE => { DestroyWindow(hwnd); APP.as_mut().unwrap().hwnd = null_mut(); 0 }
+            WM_DESTROY => { if hwnd == APP.as_ref().map(|a| a.hwnd).unwrap_or(null_mut()) { APP.as_mut().unwrap().hwnd = null_mut(); } 0 }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn main() {
+    unsafe {
+        let instance = GetModuleHandleW(null_mut());
+        let class = wide("SleepInXWindow");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: (COLOR_WINDOW + 1) as HBRUSH, ..zeroed() };
+        RegisterClassW(&wc);
+        let icon = LoadIconW(instance, 1 as *const u16);
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32; data.uID = 1; data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; data.uCallbackMessage = WM_TRAY; data.hIcon = icon;
+        let tip = wide("Sleep In X"); data.szTip[..tip.len()].copy_from_slice(&tip);
+        APP = Some(App { hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark: false });
+        Shell_NotifyIconW(NIM_ADD, &data);
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        if let Some(a) = APP.take() { if !a.icon.is_null() { DestroyIcon(a.icon); } }
+    }
+}
