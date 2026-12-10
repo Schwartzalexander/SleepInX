@@ -36,6 +36,36 @@ cargo test
 python tests/windows_smoke.py target/release/sleep-in-x.exe
 ```
 
+## GitHub Release erstellen
+
+Das Skript benötigt die GitHub CLI (`gh`). Falls sie noch nicht installiert
+ist, installiere sie unter Windows mit:
+
+```powershell
+winget install --id GitHub.cli
+```
+
+Öffne nach der Installation ein neues PowerShell-Fenster und melde dich bei
+GitHub an:
+
+```powershell
+gh auth login
+```
+
+Das Skript baut die Release-Version und lädt die EXE als Download zum GitHub
+Release hoch. Der Tag wird standardmäßig aus der Version in `Cargo.toml`
+gebildet (z. B. `v1.0.0`).
+
+```powershell
+.\release.ps1 -ReleaseNote "Fehlerbehebungen und Verbesserungen"
+```
+
+Optional kann ein eigener Tag angegeben werden:
+
+```powershell
+.\release.ps1 -ReleaseNote "Fehlerbehebungen" -Tag v1.0.1
+```
+
 Der Windows-Smoke-Test verwendet eine temporäre Kopie und einen separaten Desktop,
 prüft Timer, Eingabe-Speicherung, unveränderte Fenstergeometrie und Beenden.
 Dabei werden die Display-Timeouts kurz verändert und anschließend wiederhergestellt.
