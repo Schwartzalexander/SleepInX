@@ -6,14 +6,20 @@ einzige eigene Registry-Schreibzugriff ist der optionale Autostart-Eintrag.
 
 ## Bedienung
 
-- Linksklick: Minuten eingeben und mit Enter oder **Start** bestätigen.
+- Linksklick: Minuten eingeben, **Sleep**, **Hibernate** oder **Shutdown** auswählen
+  und mit Enter oder **Start** bestätigen.
 - Der zuletzt gültige Minutenwert wird automatisch gespeichert (1–10080).
+- Die zuletzt gewählte Aktion wird ebenfalls in `config.json` gespeichert.
+  Ohne gespeicherte Auswahl ist **Sleep** voreingestellt.
 - **Stop** bricht ab. Start/Stop ändern weder Position noch Größe des Fensters.
 - Rechtsklick: Einstellungen und **Beenden**.
 - Klick außerhalb oder Esc schließt das Popup, nicht den laufenden Timer.
 - Während des Timers beträgt der Display-Timeout eine Minute (Netz/Akku).
   Abbruch, Beenden und Ablauf stellen den konfigurierten Wert wieder her
-  (Standard: 10 Minuten). Bei Ablauf wird anschließend Windows-Sleep aufgerufen.
+  (Standard: 10 Minuten). Bei Ablauf wird ausschließlich die gewählte Aktion
+  ausgeführt: Sleep (Energiesparen), Hibernate (Ruhezustand) oder Shutdown
+  (Herunterfahren). Fehler werden als Tray-Benachrichtigung gemeldet; es gibt
+  keinen automatischen Wechsel auf eine andere Aktion.
 - Helles/dunkles Erscheinungsbild entsprechend der Windows-Einstellung beim Start.
 
 ## Philips Hue Sync Desktop
@@ -78,9 +84,10 @@ Optional kann ein eigener Tag angegeben werden:
 ```
 
 Der Windows-Smoke-Test verwendet eine temporäre Kopie und einen separaten Desktop,
-prüft Timer, Eingabe-Speicherung, unveränderte Fenstergeometrie und Beenden.
+prüft Timer, Speicherung von Eingabe und Aktion, bündige Eingabezeile,
+unveränderte Fenstergeometrie und Beenden.
 Dabei werden die Display-Timeouts kurz verändert und anschließend wiederhergestellt.
-Der PC wird nicht in Sleep versetzt.
+Keine der drei Energieaktionen wird im Test ausgelöst.
 
 Optionaler Hue-Live-Test (pausiert die Synchronisierung kurz und stellt sie wieder her):
 

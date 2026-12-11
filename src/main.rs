@@ -23,10 +23,33 @@ const ID_AUTOSTART: i32 = 107;
 const ID_HUE: i32 = 108;
 const ID_DISPLAY: i32 = 109;
 const ID_COUNTDOWN: i32 = 110;
+const ID_ACTION: i32 = 111;
+const ID_MINUTES_LABEL: i32 = 112;
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const VK_ESCAPE: u32 = 0x1B;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PowerAction {
+    #[default]
+    Sleep,
+    Hibernate,
+    Shutdown,
+}
+impl PowerAction {
+    const ALL: [Self; 3] = [Self::Sleep, Self::Hibernate, Self::Shutdown];
+    fn label(self) -> &'static str {
+        match self { Self::Sleep => "Sleep", Self::Hibernate => "Hibernate", Self::Shutdown => "Shutdown" }
+    }
+    fn suspend_mode(self) -> Option<bool> {
+        match self { Self::Sleep => Some(false), Self::Hibernate => Some(true), Self::Shutdown => None }
+    }
+}
+fn countdown_text(remain: u64, action: PowerAction) -> String {
+    format!("{:02}:{:02}:{:02} bis {}", remain / 3600, (remain / 60) % 60, remain % 60, action.label())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -35,9 +58,10 @@ struct Config {
     run_at_startup: bool,
     disable_hue_sync: bool,
     last_timer_minutes: u32,
+    last_power_action: PowerAction,
 }
 impl Default for Config {
-    fn default() -> Self { Self { default_display_minutes: 10, run_at_startup: false, disable_hue_sync: false, last_timer_minutes: 30 } }
+    fn default() -> Self { Self { default_display_minutes: 10, run_at_startup: false, disable_hue_sync: false, last_timer_minutes: 30, last_power_action: PowerAction::Sleep } }
 }
 
 struct App {
@@ -90,8 +114,8 @@ unsafe fn button(hwnd: HWND, label: &str, id: i32, x: i32, y: i32, w: i32, h: i3
 }
 unsafe fn input(hwnd: HWND, value: u32, id: i32, x: i32, y: i32, w: i32) -> HWND {
     unsafe {
-        child(hwnd, "STATIC", "", 0x000D, 120, x, y, w, 44);
-        let edit = child(hwnd, "EDIT", &value.to_string(), ES_NUMBER as u32 | WS_TABSTOP, id, x+12, y+9, w-24, 27);
+        child(hwnd, "STATIC", "", 0x000D, 120, x, y, w, 40);
+        let edit = child(hwnd, "EDIT", &value.to_string(), ES_NUMBER as u32 | WS_TABSTOP, id, x+8, y+6, w-16, 28);
         SendMessageW(edit, WM_SETFONT, APP.as_ref().unwrap().body_font as usize, 1);
         SendMessageW(edit, 0x00C5, 5, 0);
         edit
@@ -107,7 +131,9 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
             let section = child(hwnd, "STATIC", "Display-Sleep nach Timer (Minuten)", 0, 0, 20, 67, 290, 26);
             SendMessageW(section, WM_SETFONT, font as usize, 1);
             let val = APP.as_ref().map(|a| a.config.default_display_minutes).unwrap_or(10);
-            input(hwnd, val, ID_DISPLAY, 20, 99, 290);
+            input(hwnd, val, ID_DISPLAY, 20, 99, 64);
+            let unit = child(hwnd, "STATIC", "min", 0x0200, ID_MINUTES_LABEL, 90, 99, 32, 40);
+            SendMessageW(unit, WM_SETFONT, APP.as_ref().unwrap().body_font as usize, 1);
             child(hwnd, "BUTTON", "Mit Windows starten", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_AUTOSTART, 20, 153, 290, 30);
             child(hwnd, "BUTTON", "Philips Hue Sync während Timer pausieren", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, ID_HUE, 20, 192, 290, 30);
             let note = child(hwnd, "STATIC", "Hue Sync: Einstellungen > Allgemein >\nApp-Konnektivität > Fernsteuerung aktivieren.", 0, 0, 20, 224, 290, 40);
@@ -124,15 +150,29 @@ unsafe fn create_controls(hwnd: HWND, settings: bool) {
             let a = APP.as_ref().unwrap();
             if a.running {
                 let remain = a.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
-                let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
+                let s = countdown_text(remain, a.config.last_power_action);
                 let count = child(hwnd, "STATIC", &s, 0, ID_COUNTDOWN, 20, 73, 290, 48);
                 let timer_font = APP.as_ref().unwrap().timer_font;
                 SendMessageW(count, WM_SETFONT, timer_font as usize, 1);
                 button(hwnd, "Stop", ID_STOP, 103, 143, 130, 40);
             } else {
-                let edit = input(hwnd, a.config.last_timer_minutes.clamp(1,10080), ID_INPUT, 20, 85, 190);
+                let edit = input(hwnd, a.config.last_timer_minutes.clamp(1,10080), ID_INPUT, 20, 85, 64);
                 SetWindowSubclass(edit, Some(edit_subclass), 1, hwnd as usize);
-                button(hwnd, "Start", ID_START, 220, 85, 90, 40);
+                let unit = child(hwnd, "STATIC", "min", 0x0200, ID_MINUTES_LABEL, 90, 85, 32, 40);
+                SendMessageW(unit, WM_SETFONT, a.body_font as usize, 1);
+                let select = child(hwnd, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32 | CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32, ID_ACTION, 128, 85, 116, 180);
+                SendMessageW(select, WM_SETFONT, a.body_font as usize, 1);
+                for action in PowerAction::ALL {
+                    SendMessageW(select, CB_ADDSTRING, 0, wide(action.label()).as_ptr() as isize);
+                }
+                SendMessageW(select, CB_SETITEMHEIGHT, 0, 30);
+                SendMessageW(select, CB_SETITEMHEIGHT, usize::MAX, 34);
+                let mut bounds: RECT = zeroed();
+                GetWindowRect(select, &mut bounds);
+                // Native combo borders vary with the Windows theme.
+                SendMessageW(select, CB_SETITEMHEIGHT, usize::MAX, (34 + 40 - (bounds.bottom - bounds.top)) as isize);
+                SendMessageW(select, CB_SETCURSEL, a.config.last_power_action as usize, 0);
+                button(hwnd, "Start", ID_START, 250, 85, 60, 40);
                 SetFocus(edit);
             }
         }
@@ -185,6 +225,56 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 fn powercfg(minutes: u32) {
     for mode in ["ac", "dc"] {
         let _ = std::process::Command::new("powercfg.exe").args(["/change", &format!("monitor-timeout-{mode}"), &minutes.to_string()]).creation_flags(0x08000000).status();
+    }
+}
+
+fn execute_power_action(action: PowerAction) -> Result<(), String> {
+    if let Some(hibernate) = action.suspend_mode() {
+        suspend(hibernate).map_err(|error| format!("{} fehlgeschlagen: {error}", action.label()))
+    } else {
+        let status = std::process::Command::new("shutdown.exe")
+            .args(["/s", "/t", "0"]).creation_flags(0x08000000).status()
+            .map_err(|error| format!("Shutdown fehlgeschlagen: {error}"))?;
+        if status.success() { Ok(()) } else { Err(format!("Shutdown fehlgeschlagen: {status}")) }
+    }
+}
+
+fn suspend(hibernate: bool) -> Result<(), std::io::Error> {
+    use windows_sys::Win32::{Security::*, System::Threading::*};
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = (|| {
+            let mut luid = zeroed();
+            if LookupPrivilegeValueW(null_mut(), wide("SeShutdownPrivilege").as_ptr(), &mut luid) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+            };
+            let mut previous: TOKEN_PRIVILEGES = zeroed();
+            let mut size = 0;
+            if AdjustTokenPrivileges(token, 0, &privileges, std::mem::size_of_val(&previous) as u32, &mut previous, &mut size) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let error = GetLastError();
+            if error != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(error as i32));
+            }
+            // Never force suspension and never fall back to shutdown on failure.
+            let result = if SetSuspendState(hibernate, false, false) {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
+            AdjustTokenPrivileges(token, 0, &previous, 0, null_mut(), null_mut());
+            result
+        })();
+        CloseHandle(token);
+        result
     }
 }
 
@@ -260,6 +350,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                     }
+                    ID_ACTION if (wp >> 16) as u32 == CBN_SELCHANGE => {
+                        let index = SendMessageW(GetDlgItem(hwnd, ID_ACTION), CB_GETCURSEL, 0, 0);
+                        if let Some(action) = PowerAction::ALL.get(index as usize) {
+                            APP.as_mut().unwrap().config.last_power_action = *action;
+                            save_config();
+                        }
+                    }
                     ID_START => {
                         let mut b = [0u16; 24]; GetWindowTextW(GetDlgItem(hwnd, ID_INPUT), b.as_mut_ptr(), 24);
                         let mins = String::from_utf16_lossy(&b).trim_matches(char::from(0)).parse::<u64>().unwrap_or(0);
@@ -308,11 +405,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if a.deadline.map(|d| d <= Instant::now()).unwrap_or(false) {
                         a.running = false; a.deadline = None; powercfg(a.config.default_display_minutes);
                         if a.hue_was_syncing { hue_sync(true); }
-                        SetSuspendState(false, true, false);
                         if !a.hwnd.is_null() { DestroyWindow(a.hwnd); a.hwnd = null_mut(); }
+                        if let Err(error) = execute_power_action(a.config.last_power_action) { notify_error(&error); }
                     } else if !a.hwnd.is_null() {
                         let remain = a.deadline.unwrap().saturating_duration_since(Instant::now()).as_secs();
-                        let s = format!("{:02}:{:02}:{:02}", remain / 3600, (remain / 60) % 60, remain % 60);
+                        let s = countdown_text(remain, a.config.last_power_action);
                         text(GetDlgItem(a.hwnd, ID_COUNTDOWN), &s);
                     }
                 }
@@ -320,6 +417,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DRAWITEM => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
+                if item.CtlID == ID_ACTION as u32 {
+                    let a = APP.as_ref().unwrap();
+                    let selected = item.itemState & ODS_SELECTED != 0;
+                    let brush = if selected { GetSysColorBrush(COLOR_HIGHLIGHT) } else { a.input_brush };
+                    FillRect(item.hDC, &item.rcItem, brush);
+                    SetBkMode(item.hDC, TRANSPARENT as i32);
+                    SetTextColor(item.hDC, if selected { GetSysColor(COLOR_HIGHLIGHTTEXT) } else if a.dark { 0x00F2F2F2 } else { 0x00202020 });
+                    let old = SelectObject(item.hDC, a.body_font);
+                    if let Some(action) = PowerAction::ALL.get(item.itemID as usize) {
+                        let mut rect = item.rcItem;
+                        rect.left += 5;
+                        DrawTextW(item.hDC, wide(action.label()).as_ptr(), -1, &mut rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    }
+                    SelectObject(item.hDC, old);
+                    if item.itemState & ODS_FOCUS != 0 { DrawFocusRect(item.hDC, &item.rcItem); }
+                    return 1;
+                }
                 let input_frame = item.CtlID == 120;
                 let color = if input_frame { if APP.as_ref().unwrap().dark { 0x00303030 } else { 0x00F2F2F2 } }
                     else if item.itemState & ODS_SELECTED != 0 { 0x00505050 } else { 0x00383838 };
@@ -332,7 +446,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !input_frame {
                     SetBkMode(item.hDC, TRANSPARENT as i32);
                     SetTextColor(item.hDC, 0x00FFFFFF);
-                    let old = SelectObject(item.hDC, GetStockObject(DEFAULT_GUI_FONT));
+                    let font = APP.as_ref().map(|a| a.body_font).unwrap_or(GetStockObject(DEFAULT_GUI_FONT));
+                    let old = SelectObject(item.hDC, font);
                     let mut value = [0u16; 128];
                     GetWindowTextW(item.hwndItem, value.as_mut_ptr(), 128);
                     let mut rect = item.rcItem;
@@ -405,7 +520,7 @@ fn main() {
         let dark_brush = CreateSolidBrush(0x00202020);
         let title_font = CreateFontW(-25, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let body_font = CreateFontW(-20, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        let timer_font = CreateFontW(-32, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let timer_font = CreateFontW(-25, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let input_brush = CreateSolidBrush(if dark { 0x00303030 } else { 0x00F2F2F2 });
         APP = Some(App { main_hwnd: null_mut(), hwnd: null_mut(), icon, config: load_config(&exe_dir().join("config.json")), config_path: exe_dir().join("config.json"), running: false, deadline: None, settings_page: false, dark, dark_brush, title_font, body_font, timer_font, input_brush, hue_was_syncing: false });
         let hidden = CreateWindowExW(0, class.as_ptr(), wide("Sleep In X").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null_mut());
@@ -462,9 +577,23 @@ mod tests {
     fn config_keeps_last_timer_and_supports_old_files() {
         let config: Config = serde_json::from_str(r#"{"default_display_minutes":10}"#).unwrap();
         assert_eq!(config.last_timer_minutes, 30);
+        assert_eq!(config.last_power_action, PowerAction::Sleep);
         let config = Config { last_timer_minutes: 47, ..Config::default() };
         let decoded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(decoded.last_timer_minutes, 47);
+    }
+    #[test]
+    fn power_actions_persist_and_map_to_distinct_operations() {
+        assert_eq!(PowerAction::Sleep.suspend_mode(), Some(false));
+        assert_eq!(PowerAction::Hibernate.suspend_mode(), Some(true));
+        assert_eq!(PowerAction::Shutdown.suspend_mode(), None);
+        for action in PowerAction::ALL {
+            let config = Config { last_power_action: action, ..Config::default() };
+            let json = serde_json::to_string(&config).unwrap();
+            let decoded: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.last_power_action, action);
+            assert!(json.contains(&action.label().to_lowercase()));
+        }
     }
     #[test]
     fn icon_is_valid_and_loads_without_generic_fallback() {

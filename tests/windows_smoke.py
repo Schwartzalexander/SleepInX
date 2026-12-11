@@ -135,6 +135,47 @@ try:
         u.SendMessageW(edit, 0x0102, ord(ch), 0)  # WM_CHAR: real edit notifications
     wait_for(lambda: json.loads((work / "config.json").read_text())["last_timer_minutes"] == 47)
     start = u.GetDlgItem(popup, 101)
+    select = u.GetDlgItem(popup, 111)
+    unit = u.GetDlgItem(popup, 112)
+    frame = u.GetDlgItem(popup, 120)
+    assert select and unit and frame
+    assert u.SendMessageW(select, 0x0146, 0, 0) == 3  # CB_GETCOUNT
+    assert u.SendMessageW(select, 0x0147, 0, 0) == 0  # default: Sleep
+    row_rects = [rect(h) for h in (frame, unit, select, start)]
+    assert len({r[1] for r in row_rects}) == 1, row_rects
+    assert len({r[3] for r in row_rects}) == 1, row_rects
+    assert rect(frame)[2] - rect(frame)[0] == 64
+    g = c.WinDLL("gdi32", use_last_error=True)
+    u.GetDC.argtypes = [w.HWND]
+    u.GetDC.restype = w.HDC
+    u.ReleaseDC.argtypes = [w.HWND, w.HDC]
+    g.SelectObject.argtypes = [w.HDC, w.HANDLE]
+    g.SelectObject.restype = w.HANDLE
+    g.GetTextExtentPoint32W.argtypes = [w.HDC, w.LPCWSTR, c.c_int, c.POINTER(w.SIZE)]
+    dc = u.GetDC(edit)
+    old_font = g.SelectObject(dc, u.SendMessageW(edit, 0x0031, 0, 0))
+    try:
+        for label, available in (("9999", rect(edit)[2] - rect(edit)[0]),
+                                 ("min", 32), ("Hibernate", 116 - 28), ("Start", 60 - 8)):
+            size = w.SIZE()
+            assert g.GetTextExtentPoint32W(dc, label, len(label), c.byref(size))
+            assert size.cx <= available, (label, size.cx, available)
+    finally:
+        g.SelectObject(dc, old_font)
+        u.ReleaseDC(edit, dc)
+    for index, name in enumerate(("sleep", "hibernate", "shutdown")):
+        u.SendMessageW(select, 0x014E, index, 0)  # CB_SETCURSEL
+        command(popup, 111 | (1 << 16))  # CBN_SELCHANGE
+        assert json.loads((work / "config.json").read_text())["last_power_action"] == name
+    # Reopening must restore the saved choice, without executing any power action.
+    u.SendMessageW(popup, 0x0010, 0, 0)
+    u.SendMessageW(hidden, 0x0401, 1, 0x0202)
+    popup = wait_for(lambda: next((h for h in windows(process.pid) if u.IsWindowVisible(h)), None))
+    u.SetWindowPos(popup, None, 100, 100, 0, 0, 0x0015)
+    assert rect(popup) == before
+    select = u.GetDlgItem(popup, 111)
+    assert u.SendMessageW(select, 0x0147, 0, 0) == 2
+    start = u.GetDlgItem(popup, 101)
     assert u.GetWindowLongW(start, -16) & 0xF == 0xB, "Button is not owner-drawn"
     # The actual painting is covered by the Rust GDI unit test.
     command(popup, 101)
@@ -145,6 +186,7 @@ try:
     # Validate that the counter is updated without replacing the window.
     counter = u.GetDlgItem(popup, 110)
     u.GetWindowTextW(counter, buffer, 32)
+    assert " bis Shutdown" in buffer.value, buffer.value
     initial_count = buffer.value
     def countdown_changed():
         u.GetWindowTextW(counter, buffer, 32)
@@ -155,12 +197,19 @@ try:
     assert rect(popup) == before, "Stop changed position or size"
     u.GetWindowTextW(u.GetDlgItem(popup, 100), buffer, 32)
     assert buffer.value == "47", "Last timer value was lost"
+    assert u.SendMessageW(u.GetDlgItem(popup, 111), 0x0147, 0, 0) == 2
     u.SendMessageW(hidden, 0x0401, 1, 0x0205)  # tray right-click
     settings = wait_for(lambda: next((h for h in windows(process.pid) if u.GetDlgItem(h, 104)), None))
+    settings_input = u.GetDlgItem(settings, 109)
+    settings_unit = u.GetDlgItem(settings, 112)
+    settings_frame = u.GetDlgItem(settings, 120)
+    assert settings_input and settings_unit and settings_frame
+    assert rect(settings_frame)[2] - rect(settings_frame)[0] == 64
+    assert rect(settings_unit)[0] == rect(settings_frame)[2] + 6
     command(settings, 104)
     process.wait(timeout=6)
     assert process.returncode == 0
-    print("PASS: dark button, remembered input, stable Start/Stop geometry, live countdown, Exit")
+    print("PASS: aligned controls, all power selections, remembered input/action, stable Start/Stop geometry, live countdown, Exit")
     print("Disposable test directory:", work)
 finally:
     if process.poll() is None:

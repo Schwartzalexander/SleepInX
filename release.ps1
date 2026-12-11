@@ -38,8 +38,20 @@ if ($LASTEXITCODE -ne 0) {
 
 Push-Location $repoRoot
 try {
-    cargo build --release
-    if ($LASTEXITCODE -ne 0) {
+    $stdoutFile = [System.IO.Path]::GetTempFileName()
+    $stderrFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+        $build = Start-Process -FilePath $cargo -ArgumentList 'build --release' `
+            -WorkingDirectory $repoRoot -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+        Get-Content -LiteralPath $stdoutFile | ForEach-Object { Write-Host $_ }
+        Get-Content -LiteralPath $stderrFile | ForEach-Object { Write-Host $_ }
+    }
+    finally {
+        Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($build.ExitCode -ne 0) {
         throw 'Der Release-Build ist fehlgeschlagen.'
     }
 
